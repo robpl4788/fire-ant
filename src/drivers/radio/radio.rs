@@ -11,6 +11,14 @@ use crate::drivers::radio::{
     irq::IrqMask, opcode::OpCode, radio_config::LoraSf, radio_config::ModemConfig,
     radio_config::RadioConfig,
 };
+use synx_rust::synx::{PACKET_LENGTH, radio::SynxRadio};
+
+#[derive(defmt::Format, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SynxRadioError {
+    InvalidRxLength(u8),
+    InvalidRxIrq,
+    InvalidBand(u8),
+}
 
 #[derive(defmt::Format, Clone, Copy)]
 struct RxBufferStatus {
@@ -72,10 +80,82 @@ where
         self.set_tx_params();
     }
 
+    fn configure_synx(&mut self) {
+        self.config = RadioConfig::new_synx();
+        self.start_lora();
+
+        let gain = self.read_single_register(0x891);
+        self.write_single_register(0x891, gain | 0xc0);
+        let sync_high = self.read_single_register(0x944);
+        let sync_low = self.read_single_register(0x945);
+        self.write_single_register(0x944, (sync_high & 0x0f) | 0x40);
+        self.write_single_register(0x945, (sync_low & 0x0f) | 0xe0);
+    }
+
+    fn set_synx_band(&mut self, band: u8) -> Result<(), SynxRadioError> {
+        if !(1..=80).contains(&band) {
+            return Err(SynxRadioError::InvalidBand(band));
+        }
+
+        let frequency = 2_401_000_000u64 + u64::from(band) * 1_000_000;
+        self.config.rf_frequency_word = ((frequency << 18) / 52_000_000) as u32;
+        self.set_standby();
+        self.clear_all_irq_status();
+        self.set_rf_frequency();
+        Ok(())
+    }
+
+    fn receive_synx_packet(&mut self) -> Result<[u8; PACKET_LENGTH], SynxRadioError> {
+        let irq_status = self.get_irq_status();
+        self.clear_all_irq_status();
+
+        if !irq_status.contains(IrqMask::RX_DONE)
+            || irq_status.contains(IrqMask::HEADER_ERROR)
+            || irq_status.contains(IrqMask::CRC_ERROR)
+        {
+            defmt::warn!(
+                "SX1280 receive IRQ: {=u8:02x}{=u8:02x}",
+                irq_status.top(),
+                irq_status.bottom()
+            );
+            return Err(SynxRadioError::InvalidRxIrq);
+        }
+
+        let rx_buffer_status = self.get_rx_buffer_status();
+        // GetRxBufferStatus reports zero in LoRa implicit-header mode.
+        let payload_length = self.read_single_register(0x901);
+        if payload_length as usize != PACKET_LENGTH {
+            return Err(SynxRadioError::InvalidRxLength(payload_length));
+        }
+
+        Ok(self.read_buffer_16(rx_buffer_status.rx_start_buffer_pointer))
+    }
+
     pub fn transmit(&mut self, data: u8) {
         self.clear_all_irq_status();
         self.write_buffer_single(self.config.tx_buffer_base_address, data);
         self.set_tx();
+    }
+
+    fn transmit_synx_packet(&mut self, data: &[u8; PACKET_LENGTH]) {
+        self.clear_all_irq_status();
+        let mut command = [0; PACKET_LENGTH + 2];
+        command[0] = OpCode::WriteBuffer as u8;
+        command[1] = self.config.tx_buffer_base_address;
+        command[2..].copy_from_slice(data);
+        self.spi_command(&mut command);
+        self.set_tx();
+    }
+
+    fn read_buffer_16(&mut self, address: u8) -> [u8; PACKET_LENGTH] {
+        let mut command = [NOP; PACKET_LENGTH + 3];
+        command[0] = OpCode::ReadBuffer as u8;
+        command[1] = address;
+        self.spi_command(&mut command);
+
+        let mut result = [0; PACKET_LENGTH];
+        result.copy_from_slice(&command[3..]);
+        result
     }
 
     pub async fn recieve(&mut self) -> u8 {
@@ -254,9 +334,7 @@ where
 
     fn spi_command(&mut self, buffer: &mut [u8]) {
         // Wait for busy to go low so the transciever is ready to recieve a command
-        while self.is_busy() {
-            println!("busy");
-        }
+        while self.is_busy() {}
 
         self.n_chip_select.set_low();
 
@@ -266,8 +344,6 @@ where
 
         self.n_chip_select.set_high();
         self.status = RadioStatus::interpret_status(&buffer[0]);
-
-        println!("status: {:?}", &self.status);
     }
 
     // Write to the buffer
@@ -296,5 +372,34 @@ where
 
     pub fn is_rx_done(&mut self) -> bool {
         self.rx_done.is_high()
+    }
+}
+
+impl<SPIInstance> SynxRadio for Radio<SPIInstance>
+where
+    SPIInstance: spi::Instance + 'static,
+{
+    type Error = SynxRadioError;
+
+    fn configure(&mut self) -> Result<(), Self::Error> {
+        self.configure_synx();
+        Ok(())
+    }
+
+    fn set_band(&mut self, band: u8) -> Result<(), Self::Error> {
+        self.set_synx_band(band)
+    }
+
+    async fn receive(&mut self) -> Result<[u8; PACKET_LENGTH], Self::Error> {
+        self.clear_all_irq_status();
+        self.set_rx();
+        self.rx_done.wait_for_high().await;
+        self.receive_synx_packet()
+    }
+
+    async fn send(&mut self, frame: &[u8; PACKET_LENGTH]) -> Result<(), Self::Error> {
+        self.transmit_synx_packet(frame);
+        self.tx_done.wait_for_high().await;
+        Ok(())
     }
 }

@@ -9,6 +9,7 @@ pub struct RadioConfig {
     pub rx_buffer_base_address: u8,
     pub tx_params: TxParams,
     pub packet_type: PacketType,
+    pub rf_frequency_word: u32,
 }
 
 impl RadioConfig {
@@ -40,7 +41,23 @@ impl RadioConfig {
             rx_buffer_base_address: 0x80,
             tx_params,
             packet_type: PacketType::LORA,
+            rf_frequency_word: 0xb89d89,
         }
+    }
+
+    pub fn new_synx() -> Self {
+        let mut config = Self::new_lora();
+        let ModemConfig::LoRa {
+            ref mut modulation,
+            ref mut packet,
+        } = config.modem;
+        modulation.spread_factor = LoraSf::LoraSf7;
+        modulation.coding_rate = LoraCr::LoraCr4_6;
+        packet.header_type = LoraHeaderType::ImplicitHeader;
+        packet.payload_length = 16;
+        packet.crc = LoraCrc::Disable;
+        config.rf_frequency_word = ((2_423_000_000u64 << 18) / 52_000_000) as u32;
+        config
     }
 
     pub fn set_tx_params_command(&self) -> [u8; 3] {
@@ -121,9 +138,10 @@ impl RadioConfig {
         }
     }
 
-    // Set to 2.4ghz exactly, can be changed later but this should work for testing
+    // The frequency word is set by the selected radio configuration.
     pub fn set_rf_frequency_command(&self) -> [u8; 4] {
-        [OpCode::SetRfFrequency as u8, 0xb8, 0x9d, 0x89]
+        let word = self.rf_frequency_word.to_be_bytes();
+        [OpCode::SetRfFrequency as u8, word[1], word[2], word[3]]
     }
 }
 
@@ -251,4 +269,29 @@ pub enum RampTime {
 pub struct TxParams {
     power: u8,
     ramp_time: RampTime,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn synx_config_matches_protocol_radio_parameters() {
+        let config = RadioConfig::new_synx();
+        let ModemConfig::LoRa { modulation, packet } = config.modem;
+
+        assert_eq!(modulation.spread_factor as u8, LoraSf::LoraSf7 as u8);
+        assert_eq!(modulation.bandwidth as u8, LoraBw::LoraBw800 as u8);
+        assert_eq!(modulation.coding_rate as u8, LoraCr::LoraCr4_6 as u8);
+        assert_eq!(
+            packet.header_type as u8,
+            LoraHeaderType::ImplicitHeader as u8
+        );
+        assert_eq!(packet.payload_length, 16);
+        assert_eq!(packet.crc as u8, LoraCrc::Disable as u8);
+        assert_eq!(
+            config.rf_frequency_word,
+            ((2_423_000_000u64 << 18) / 52_000_000) as u32
+        );
+    }
 }
