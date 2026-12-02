@@ -4,6 +4,7 @@
 use defmt::*;
 use defmt_rtt as _;
 use embassy_executor::Spawner;
+use embassy_time::Instant;
 
 use panic_probe as _;
 
@@ -11,7 +12,7 @@ use crate::boards::v2_control_board;
 use crate::drivers::radio::radio::SynxRadioError;
 use synx_rust::{
     reciever::{ReceiveError, ReceiverState, SynxReciever},
-    synx::{SettingName, SettingString, SettingValue},
+    synx::{FloatPrecision, LogName, LogValue, SettingName, SettingString, SettingValue},
 };
 
 mod boards;
@@ -29,9 +30,25 @@ fn stick_brightness(value: i16) -> f32 {
     }
 }
 
+fn simulated_battery_voltage(elapsed_ms: u64) -> f32 {
+    let phase = elapsed_ms % 5000;
+    let ramp = if phase <= 2500 { phase } else { 5000 - phase };
+    7.0 + ramp as f32 / 2500.0
+}
+
 #[cfg(test)]
 mod tests {
-    use super::stick_brightness;
+    use super::{simulated_battery_voltage, stick_brightness};
+
+    #[test]
+    fn simulated_battery_cycles_between_seven_and_eight_volts_at_one_hz() {
+        assert_eq!(simulated_battery_voltage(0), 7.0);
+        assert_eq!(simulated_battery_voltage(250), 7.5);
+        assert_eq!(simulated_battery_voltage(500), 8.0);
+        assert_eq!(simulated_battery_voltage(750), 7.5);
+        assert_eq!(simulated_battery_voltage(1000), 7.0);
+        assert_eq!(simulated_battery_voltage(1500), 8.0);
+    }
 
     #[test]
     fn stick_brightness_fades_from_center_to_either_end() {
@@ -67,7 +84,16 @@ async fn main(_spawner: Spawner) {
         )
         .expect("Failed to advertise receiver name");
 
+    let voltage_start = Instant::now();
     loop {
+        let voltage = simulated_battery_voltage(voltage_start.elapsed().as_millis());
+        receiver
+            .log_value(
+                LogName::make("Vbat"),
+                LogValue::FLOAT(voltage, FloatPrecision::F16),
+            )
+            .expect("Failed to log battery voltage");
+
         match receiver.recieve().await {
             Ok(()) => {
                 if receiver.time_since_last_control_value().is_some() {
